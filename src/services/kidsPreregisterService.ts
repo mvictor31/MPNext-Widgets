@@ -53,8 +53,9 @@ export type MPClient = Pick<
   MPHelper, "getTableRecords" | "createTableRecords" | "updateTableRecords" | "sendMessage"
 >;
 
-/** Kids ministers by Congregation_ID. Kept in an env var because this repo is public. */
-export type CampusContacts = Record<string, { name: string; email: string }>;
+export interface CampusContact { name: string; email: string }
+/** Who to email, by Congregation_ID: one person or a list. Kept in an env var because this repo is public. */
+export type CampusContacts = Record<string, CampusContact | CampusContact[]>;
 
 export function loadCampusContacts(): CampusContacts {
   return JSON.parse(process.env.KIDS_PREREG_CONTACTS || "{}");
@@ -84,6 +85,14 @@ export function pickGroup(kid: Pick<Kid, "birthdate" | "grade">, groups: KidsGro
   return fits.length === 1 ? fits[0] : null;
 }
 
+/**
+ * Midnight today in church time. Ministry Platform reads dates as Eastern time,
+ * so a UTC "now" lands hours ahead and the kid is not a current group member until then.
+ */
+export function startOfTodayInMP(now = new Date()): string {
+  return `${now.toLocaleDateString("en-CA", { timeZone: "America/New_York" })}T00:00:00`;
+}
+
 const quote = (s: string) => `'${s.replace(/'/g, "''")}'`;
 const html = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const mpPhone = (d: string) => `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}`;
@@ -92,7 +101,23 @@ export class KidsPreregisterService {
   constructor(private mp: MPClient = new MPHelper(), private contacts = loadCampusContacts()) {}
 
   isCampusLive(congregationId: number): boolean {
-    return Boolean(this.contacts[String(congregationId)]);
+    return this.contactsFor(congregationId).length > 0;
+  }
+
+  private contactsFor(congregationId: number): CampusContact[] {
+    return [this.contacts[String(congregationId)] ?? []].flat();
+  }
+
+  /** For the email only, so a failed lookup never stops a family from being saved. */
+  private async campusName(congregationId: number): Promise<string> {
+    try {
+      const rows = await this.mp.getTableRecords<{ Congregation_Name: string }>({
+        table: "Congregations", select: "Congregation_Name", filter: `Congregation_ID = ${congregationId}`, top: 1,
+      });
+      return rows[0]?.Congregation_Name || `campus ${congregationId}`;
+    } catch {
+      return `campus ${congregationId}`;
+    }
   }
 
   /** Resolves when the family is created or handed to staff; throws if nothing was saved. */
@@ -137,7 +162,7 @@ export class KidsPreregisterService {
           Group_ID: group.Group_ID,
           Participant_ID: participantId,
           Group_Role_ID: lookups.memberRoleId,
-          Start_Date: new Date().toISOString(),
+          Start_Date: startOfTodayInMP(),
         });
       } catch (e) {
         console.error("Kids pre-registration: kid failed", e);
@@ -215,7 +240,7 @@ export class KidsPreregisterService {
     const participantId = await this.create("Participants", "Participant_ID", {
       Contact_ID: contactId,
       Participant_Type_ID: participantTypeId,
-      Participant_Start_Date: new Date().toISOString(),
+      Participant_Start_Date: startOfTodayInMP(),
     });
     await this.mp.updateTableRecords("Contacts", [{
       Contact_ID: contactId,
@@ -225,7 +250,7 @@ export class KidsPreregisterService {
   }
 
   private async notify(p: Preregistration, kind: "new" | "existing", problems: string[]) {
-    const to = this.contacts[String(p.congregationId)];
+    const campus = await this.campusName(p.congregationId);
     const from = process.env.KIDS_PREREG_FROM;
     if (!from) throw new Error("KIDS_PREREG_FROM is not set");
     const gradeLabel = (g: Grade) => (g === "PRE" ? "not in kindergarten yet" : GRADE_GROUP[g]);
@@ -239,9 +264,9 @@ export class KidsPreregisterService {
         : "<p>The family is in Ministry Platform and can check in with their phone number.</p>";
     await this.mp.sendMessage({
       FromAddress: { DisplayName: "Family Church Website", Address: from },
-      ToAddresses: [{ DisplayName: to.name, Address: to.email }],
-      Subject: "A pre-registered family is coming",
-      Body: `<p>${html(`${p.parent.firstName} ${p.parent.lastName}`)} pre-registered on the website and plans to visit on a Sunday.</p>`
+      ToAddresses: this.contactsFor(p.congregationId).map((c) => ({ DisplayName: c.name, Address: c.email })),
+      Subject: `A pre-registered family is coming to ${campus}`,
+      Body: `<p>${html(`${p.parent.firstName} ${p.parent.lastName}`)} pre-registered on the website and plans to visit ${html(campus)} on a Sunday.</p>`
         + `<p>Phone: ${mpPhone(p.parent.mobile)}<br>Email: ${html(p.parent.email)}</p><ul>${kids.join("")}</ul>${status}`,
     });
   }
