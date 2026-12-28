@@ -1,7 +1,7 @@
 /** Run: npx tsx --test src/services/kidsPreregisterService.test.ts  (uses a stand-in, never Ministry Platform) */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { KidsPreregisterService, pickGroup, preregisterSchema, type MPClient, type Preregistration } from "./kidsPreregisterService";
+import { KidsPreregisterService, pickGroup, preregisterSchema, startOfTodayInMP, type CampusContacts, type MPClient, type Preregistration } from "./kidsPreregisterService";
 
 process.env.KIDS_PREREG_FROM = "website@example.com";
 const contacts = { "35": { name: "Kids Minister", email: "kids@example.com" } };
@@ -18,7 +18,7 @@ const mouse: Preregistration = {
   ],
 };
 
-function fake(opts: { existing?: boolean; failTable?: string; failEmail?: boolean } = {}) {
+function fake(opts: { existing?: boolean; failTable?: string; failEmail?: boolean } = {}, to: CampusContacts = contacts) {
   const created: { table: string; record: any }[] = [];
   const emails: any[] = [];
   let id = 100;
@@ -26,6 +26,7 @@ function fake(opts: { existing?: boolean; failTable?: string; failEmail?: boolea
     async getTableRecords({ table, select }: any) {
       if (table === "Contacts") return opts.existing ? [{ Contact_ID: 1 }] : [];
       if (table === "Groups") return groups;
+      if (table === "Congregations") return [{ Congregation_Name: "Lake Worth Beach" }];
       return [{ [select]: 7 }];
     },
     async createTableRecords(table: string, [record]: any[], { $select }: any) {
@@ -37,7 +38,7 @@ function fake(opts: { existing?: boolean; failTable?: string; failEmail?: boolea
     async sendMessage(m: any) { if (opts.failEmail) throw new Error("mail"); emails.push(m); return {}; },
   } as unknown as MPClient;
   const count = (t: string) => created.filter((c) => c.table === t).length;
-  return { service: new KidsPreregisterService(mp, contacts), created, emails, count };
+  return { service: new KidsPreregisterService(mp, to), created, emails, count };
 }
 
 test("groups: birthdate ranges, including edges, and grades", () => {
@@ -60,7 +61,7 @@ test("new family: household, three people, two kids in groups, one email", async
   assert.deepEqual(f.created.filter((c) => c.table === "Group_Participants").map((c) => c.record.Group_ID), [3, 6]);
   assert.equal(f.created.find((c) => c.table === "Contacts")!.record.Mobile_Phone, "561-555-0123");
   assert.equal(f.emails[0].ToAddresses[0].Address, "kids@example.com");
-  assert.match(f.emails[0].Subject, /pre-registered family/);
+  assert.match(f.emails[0].Subject, /family is coming to Lake Worth Beach/);
   assert.doesNotMatch(f.emails[0].Body, /2024-03-02/);
 });
 
@@ -96,4 +97,23 @@ test("bad input is refused", () => {
   assert.ok(!preregisterSchema.safeParse({ ...mouse, kids: [] }).success);
   assert.ok(!preregisterSchema.safeParse({ ...mouse, kids: [{ ...mouse.kids[0], birthdate: "2024-02-30" }] }).success);
   assert.ok(!preregisterSchema.safeParse({ ...mouse, parent: { ...mouse.parent, firstName: "<b>x" } }).success);
+});
+
+test("start dates are midnight today in church time, never in the future", async () => {
+  assert.equal(startOfTodayInMP(new Date("2026-12-28T03:46:00Z")), "2026-12-27T00:00:00");
+  assert.equal(startOfTodayInMP(new Date("2026-07-05T12:00:00Z")), "2026-07-05T00:00:00");
+  const f = fake();
+  await f.service.register(mouse);
+  for (const { table, record } of f.created) {
+    if (table === "Group_Participants") assert.match(record.Start_Date, /T00:00:00$/);
+    if (table === "Participants") assert.match(record.Participant_Start_Date, /T00:00:00$/);
+  }
+});
+
+test("a campus can have two contacts, and a kid with no matching group is flagged", async () => {
+  const two = [{ name: "Kids", email: "kids@example.com" }, { name: "Preschool", email: "preschool@example.com" }];
+  const f = fake({}, { "17": two });
+  await f.service.register({ ...mouse, congregationId: 17, kids: [{ ...mouse.kids[0], birthdate: "2022-10-01" }] });
+  assert.deepEqual(f.emails[0].ToAddresses.map((a: any) => a.Address), two.map((c) => c.email));
+  assert.match(f.emails[0].Body, /needs a check-in group/);
 });
